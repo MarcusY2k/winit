@@ -119,6 +119,11 @@ pub(crate) struct State {
     // or windowWillExitFullScreen and windowDidExitFullScreen.
     // We must not toggle fullscreen when this is true.
     in_fullscreen_transition: Cell<bool>,
+    // This is true from a `toggleFullScreen:` that `set_fullscreen` sent until the transition it
+    // asked for starts (`windowWillEnterFullScreen` or `windowWillExitFullScreen`) or fails to.
+    // AppKit drops a second `toggleFullScreen:` sent in that time, so a change asked for then
+    // waits in `target_fullscreen`, as during a transition.
+    fullscreen_toggle_pending: Cell<bool>,
     standard_frame: Cell<Option<NSRect>>,
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
@@ -251,6 +256,8 @@ declare_class!(
                     *fullscreen = Some(Fullscreen::Borderless(current_monitor));
                 },
             }
+            drop(fullscreen);
+            self.end_fullscreen_toggle();
             self.ivars().in_fullscreen_transition.set(true);
         }
 
@@ -259,6 +266,7 @@ declare_class!(
         fn window_will_exit_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowWillExitFullScreen:");
 
+            self.end_fullscreen_toggle();
             self.ivars().in_fullscreen_transition.set(true);
         }
 
@@ -330,6 +338,7 @@ declare_class!(
         #[method(windowDidFailToEnterFullScreen:)]
         fn window_did_fail_to_enter_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidFailToEnterFullScreen:");
+            self.end_fullscreen_toggle();
             self.ivars().in_fullscreen_transition.set(false);
             self.ivars().target_fullscreen.replace(None);
             if self.ivars().initial_fullscreen.get() {
@@ -433,6 +442,22 @@ declare_class!(
 
     // Key-Value Observing
     unsafe impl WindowDelegate {
+        /// Sent a while after a `toggleFullScreen:` from `set_fullscreen`, in case AppKit never
+        /// starts or fails the transition it asked for: the change waiting in `target_fullscreen`
+        /// is made then, so it isn't held back for good.
+        #[method(winitFullscreenToggleTimedOut:)]
+        fn fullscreen_toggle_timed_out(&self, _: Option<&AnyObject>) {
+            trace_scope!("winitFullscreenToggleTimedOut:");
+            if !self.ivars().fullscreen_toggle_pending.replace(false) {
+                return;
+            }
+            if !self.ivars().in_fullscreen_transition.get() {
+                if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
+                    self.set_fullscreen(target_fullscreen);
+                }
+            }
+        }
+
         #[method(observeValueForKeyPath:ofObject:change:context:)]
         fn observe_value(
             &self,
@@ -733,6 +758,7 @@ impl WindowDelegate {
             fullscreen: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
+            fullscreen_toggle_pending: Cell::new(false),
             standard_frame: Cell::new(None),
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
@@ -1222,6 +1248,29 @@ impl WindowDelegate {
         }
     }
 
+    /// After `set_fullscreen` sent `toggleFullScreen:`: later changes wait until the transition
+    /// it asked for starts, fails, or doesn't come within a second.
+    fn start_fullscreen_toggle(&self) {
+        self.cancel_fullscreen_toggle_timeout();
+        self.ivars().fullscreen_toggle_pending.set(true);
+        let timed_out = sel!(winitFullscreenToggleTimedOut:);
+        unsafe { self.performSelector_withObject_afterDelay(timed_out, None, 1.0) };
+    }
+
+    /// The transition `start_fullscreen_toggle` waits for has started or failed.
+    fn end_fullscreen_toggle(&self) {
+        if self.ivars().fullscreen_toggle_pending.replace(false) {
+            self.cancel_fullscreen_toggle_timeout();
+        }
+    }
+
+    fn cancel_fullscreen_toggle_timeout(&self) {
+        let timed_out = sel!(winitFullscreenToggleTimedOut:);
+        unsafe {
+            NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(self, timed_out, None)
+        };
+    }
+
     /// This is called when the window is exiting fullscreen, whether by the
     /// user clicking on the green fullscreen button or programmatically by
     /// `toggleFullScreen:`
@@ -1307,8 +1356,10 @@ impl WindowDelegate {
         if self.ivars().is_simple_fullscreen.get() {
             return;
         }
-        if self.ivars().in_fullscreen_transition.get() {
-            // We can't set fullscreen here.
+        let ivars = self.ivars();
+        if ivars.in_fullscreen_transition.get() || ivars.fullscreen_toggle_pending.get() {
+            // We can't set fullscreen here: AppKit drops a `toggleFullScreen:` sent before the
+            // transition an earlier one asked for has ended.
             // Set fullscreen after transition.
             self.ivars().target_fullscreen.replace(Some(fullscreen));
             return;
@@ -1412,13 +1463,14 @@ impl WindowDelegate {
 
         self.ivars().fullscreen.replace(fullscreen.clone());
 
-        fn toggle_fullscreen(window: &WinitWindow) {
+        let toggle_fullscreen = |window: &WinitWindow| {
             // Window level must be restored from `CGShieldingWindowLevel()
             // + 1` back to normal in order for `toggleFullScreen` to do
             // anything
             window.setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
             window.toggleFullScreen(None);
-        }
+            self.start_fullscreen_toggle();
+        };
 
         match (old_fullscreen, fullscreen) {
             (None, Some(fullscreen)) => {
