@@ -49,3 +49,9 @@ changelog entry.
   a second one.
 - On Wayland, report two-finger touchpad `PinchGesture` and `RotationGesture` on compositors that
   support the pointer gestures protocol.
+
+### Fixed
+
+- On macOS, a `set_fullscreen` call made before the fullscreen transition an earlier one started
+  is no longer dropped, so leaving fullscreen right after entering it no longer leaves the window
+  fullscreen.
