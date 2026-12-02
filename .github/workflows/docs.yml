@@ -7,6 +7,9 @@ on:
 jobs:
   docs:
     name: Documentation
+    # This fork has no GitHub Pages site, so the deploy can only fail here. CI's
+    # "Check docs.rs documentation" step still builds the same rustdoc on every push.
+    if: github.repository == 'rust-windowing/winit'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}winit
