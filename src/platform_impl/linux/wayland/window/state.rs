@@ -404,10 +404,15 @@ impl WindowState {
 
     /// Whether to stop waiting for the frame callback in flight (see [`frame_callback_lost`]).
     pub fn frame_callback_overdue(&self, now: Instant) -> Option<Duration> {
+        let suspended = self
+            .last_configure
+            .as_ref()
+            .is_some_and(|configure| configure.state.contains(XdgWindowState::SUSPENDED));
         frame_callback_lost(
             self.frame_callback_state,
             self.frame_callback_requested_at,
             self.active_since_frame_request,
+            suspended,
             now,
         )
     }
@@ -544,6 +549,10 @@ impl WindowState {
         }
 
         let new_state = configure.state;
+        if new_state.contains(XdgWindowState::SUSPENDED) {
+            // Activity before minimization is not evidence that the window is still shown.
+            self.active_since_frame_request = false;
+        }
         let old_state = self.last_configure.as_ref().map(|configure| configure.state);
 
         let state_change_requires_resize = old_state
@@ -1637,8 +1646,8 @@ impl GrabState {
 pub const FRAME_CALLBACK_GRACE: Duration = Duration::from_secs(1);
 
 /// Whether a frame callback is lost: requested more than [`FRAME_CALLBACK_GRACE`] ago and not
-/// answered, although the window had input, focus or a configure since. Returns how long it has
-/// been pending.
+/// answered, although the non-suspended window had input, focus or a configure since. Returns
+/// how long it has been pending.
 ///
 /// Redraws wait for the frame callback of the last frame, and the next frame is what requests the
 /// next callback. A compositor withholds callbacks from a window it isn't showing (GNOME, a covered
@@ -1650,10 +1659,14 @@ pub fn frame_callback_lost(
     state: FrameCallbackState,
     requested_at: Option<Instant>,
     active_since: bool,
+    suspended: bool,
     now: Instant,
 ) -> Option<Duration> {
     let pending = now.saturating_duration_since(requested_at?);
-    (state == FrameCallbackState::Requested && active_since && pending >= FRAME_CALLBACK_GRACE)
+    (state == FrameCallbackState::Requested
+        && active_since
+        && !suspended
+        && pending >= FRAME_CALLBACK_GRACE)
         .then_some(pending)
 }
 
@@ -1702,23 +1715,36 @@ mod frame_callback_tests {
     fn a_window_in_use_stops_waiting_for_a_lost_callback() {
         let at = Instant::now();
         let later = at + FRAME_CALLBACK_GRACE + Duration::from_millis(1);
-        assert!(frame_callback_lost(FrameCallbackState::Requested, Some(at), true, later).is_some());
+        assert!(frame_callback_lost(FrameCallbackState::Requested, Some(at), true, false, later)
+            .is_some());
     }
 
     #[test]
     fn a_hidden_window_keeps_waiting() {
         let at = Instant::now();
         let later = at + FRAME_CALLBACK_GRACE * 100;
-        assert!(
-            frame_callback_lost(FrameCallbackState::Requested, Some(at), false, later).is_none()
-        );
+        assert!(frame_callback_lost(FrameCallbackState::Requested, Some(at), false, false, later)
+            .is_none());
+    }
+
+    #[test]
+    fn a_suspended_window_keeps_waiting_even_after_prior_activity() {
+        let at = Instant::now();
+        let later = at + FRAME_CALLBACK_GRACE * 2;
+        assert!(frame_callback_lost(FrameCallbackState::Requested, Some(at), true, true, later)
+            .is_none());
+        assert!(frame_callback_lost(FrameCallbackState::Requested, Some(at), false, false, later)
+            .is_none());
+        assert!(frame_callback_lost(FrameCallbackState::Requested, Some(at), true, false, later)
+            .is_some());
     }
 
     #[test]
     fn a_callback_is_given_its_time_first() {
         let at = Instant::now();
         let soon = at + FRAME_CALLBACK_GRACE / 2;
-        assert!(frame_callback_lost(FrameCallbackState::Requested, Some(at), true, soon).is_none());
+        assert!(frame_callback_lost(FrameCallbackState::Requested, Some(at), true, false, soon)
+            .is_none());
     }
 
     #[test]
@@ -1726,7 +1752,7 @@ mod frame_callback_tests {
         let at = Instant::now();
         let later = at + FRAME_CALLBACK_GRACE * 2;
         for state in [FrameCallbackState::None, FrameCallbackState::Received] {
-            assert!(frame_callback_lost(state, Some(at), true, later).is_none());
+            assert!(frame_callback_lost(state, Some(at), true, false, later).is_none());
         }
     }
 }
