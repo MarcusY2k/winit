@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn a_childs_keys_are_delivered_to_its_focused_parent() {
+    fn child_keys_are_delivered_to_the_focused_parent() {
         const CHILD: u32 = 30;
         const GRANDCHILD: u32 = 40;
         let parent = |window| match window {
