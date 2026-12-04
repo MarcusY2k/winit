@@ -6,9 +6,12 @@
 
 use std::path::Path;
 
+/// Normalize Windows checkout line endings for multiline source assertions.
 fn source(path: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform_impl").join(path);
-    std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 /// The text after `start`, up to the first `end`.
