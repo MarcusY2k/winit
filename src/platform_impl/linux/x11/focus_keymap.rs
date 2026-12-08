@@ -3,7 +3,7 @@
 //! X11 sends KeymapNotify immediately after FocusIn for KeymapState subscribers.
 //! Unlike a later QueryKeymap reply, that event still describes the focus boundary
 //! when a repeat and its release are already queued by the time dispatch resumes.
-//! See https://www.x.org/releases/X11R7.5/doc/libX11/libX11.html, section 10.8.
+//! See <https://www.x.org/releases/X11R7.5/doc/libX11/libX11.html>, section 10.8.
 
 #[derive(Default)]
 pub(super) struct FocusKeymap {
