@@ -127,6 +127,8 @@ jobs:
            cargo update -p tracing-web --precise 0.1.3
            cargo update -p wasm-bindgen -p wasm-bindgen-futures -p js-sys -p web-sys
            cargo update -p syn@2 --precise 2.0.114
+           # combine 4.6.10 uses core::error, which Rust 1.70.0 does not have, and it sets no rust-version.
+           cargo update -p combine --precise 4.6.9
 
     - name: Install GCC Multilib
       if: (matrix.platform.os == 'ubuntu-latest') && contains(matrix.platform.target, 'i686')
