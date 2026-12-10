@@ -61,6 +61,11 @@ changelog entry.
 
 ### Fixed
 
+- On Windows, keys held when a menu opens (the window menu that Alt+Space opens, a menu bar or a
+  popup menu) get a synthetic release and the modifiers are cleared, as when the window loses
+  focus. The menu takes their key-ups, so Alt and Space stayed pressed after it closed. A key
+  whose character was still queued when the window lost focus or a menu opened is no longer
+  pressed again by that character after its release.
 - On macOS, events queued while another event was handled (a window the app moves or resizes
   in response) are delivered during a live resize, a drag or a modal too, instead of after it
   ends, so the app's other windows follow the resize.
