@@ -61,6 +61,9 @@ changelog entry.
 
 ### Fixed
 
+- On macOS, events queued while another event was handled (a window the app moves or resizes
+  in response) are delivered during a live resize, a drag or a modal too, instead of after it
+  ends, so the app's other windows follow the resize.
 - On Wayland, a window whose frame callback never arrives no longer stops redrawing for good: once
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps

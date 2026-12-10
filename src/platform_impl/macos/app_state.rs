@@ -331,12 +331,25 @@ impl ApplicationDelegate {
         } else {
             let pending = &self.ivars().pending_dispatch;
             pending.set(pending.get().checked_add(1).expect("deferred dispatch count exhausted"));
-            let this = self.retain();
-            self.ivars().run_loop.queue_closure(move || {
+            Self::dispatch_queued(self.retain(), Box::new(handle));
+        }
+    }
+
+    /// Runs the queued `handle` once the run loop gets to it in any mode, a live resize's
+    /// included, so the events queued while handling one of the resize's events (another window
+    /// moved by the app) don't hold back the rest of the resize's. While an event is still being
+    /// handled (a modal or a drag the handler runs), `handle` waits in the queue again, still in
+    /// order: every queued handle after it finds the handler in use too.
+    fn dispatch_queued(this: Retained<Self>, handle: Box<dyn FnOnce(&Self)>) {
+        let run_loop = RunLoop::main(MainThreadMarker::from(&*this));
+        run_loop.queue_closure_in_common_modes(move || {
+            if this.ivars().event_handler.in_use() {
+                Self::dispatch_queued(this, handle);
+            } else {
                 let _pending = PendingDispatch(&this.ivars().pending_dispatch);
                 handle(&this);
-            });
-        }
+            }
+        });
     }
 
     pub fn handle_window_event(&self, window_id: WindowId, event: WindowEvent) {
