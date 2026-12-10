@@ -161,6 +161,12 @@ jobs:
            cargo update -p wasm-bindgen -p wasm-bindgen-futures -p js-sys -p web-sys
            cargo update -p syn@2 --precise 2.0.114
 
+    - name: Pin dependencies without a `rust-version` for Rust 1.70
+      # These crates declare no `rust-version`, so the resolver above can't skip their releases
+      # that need a newer compiler. combine 4.6.10 uses `core::error`, stable since Rust 1.81.
+      if: matrix.toolchain == '1.70.0'
+      run: cargo update -p combine --precise 4.6.9
+
     - name: Install GCC Multilib
       if: (matrix.platform.os == 'ubuntu-latest') && contains(matrix.platform.target, 'i686')
       run: sudo apt-get update && sudo apt-get install gcc-multilib
