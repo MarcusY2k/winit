@@ -19,8 +19,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::TextServices::HKL;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    PeekMessageW, MSG, PM_NOREMOVE, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
-    WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    PeekMessageW, MSG, PM_NOREMOVE, WM_CHAR, WM_DEADCHAR, WM_ENTERMENULOOP, WM_KEYDOWN,
+    WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WM_SYSCHAR, WM_SYSDEADCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use smol_str::SmolStr;
@@ -99,8 +100,17 @@ impl KeyEventBuilder {
                     let key_events = Self::synthesize_kbd_state(ElementState::Pressed, &kbd_state);
                     MatchResult::MessagesToDispatch(self.pending.complete_multi(key_events))
                 },
-                WM_KILLFOCUS => {
+                WM_KILLFOCUS | WM_ENTERMENULOOP => {
                     // synthesize keyup events
+                    //
+                    // A menu's modal loop (the window menu that Alt+Space opens, a menu bar or a
+                    // popup menu) reads the keyboard until it closes, and the window does not
+                    // lose focus, so the releases of keys held when it opened never reach it.
+                    //
+                    // A press still waiting for its character is dropped: the key is released
+                    // below, and a character that arrives later would otherwise press it again
+                    // after its release.
+                    *self.event_info.lock().unwrap() = None;
                     let kbd_state = get_kbd_state();
                     let key_events = Self::synthesize_kbd_state(ElementState::Released, &kbd_state);
                     MatchResult::MessagesToDispatch(self.pending.complete_multi(key_events))
@@ -169,7 +179,10 @@ impl KeyEventBuilder {
                     *result = ProcResult::Value(0);
                     // At this point, we know that there isn't going to be any more events related
                     // to this key press
-                    let event_info = self.event_info.lock().unwrap().take().unwrap();
+                    let Some(event_info) = self.event_info.lock().unwrap().take() else {
+                        // The press was dropped when the window lost focus or a menu opened.
+                        return MatchResult::TokenToRemove(pending_token);
+                    };
                     let ev = event_info.finalize();
                     MatchResult::MessagesToDispatch(self.pending.complete_pending(
                         pending_token,
@@ -1412,5 +1425,154 @@ mod alt_code_tests {
         // input method text, which reaches the app as `Ime` events.
         let (_, typed) = release_then_char(WM_KEYUP, VK_RETURN, 0x1c, 'x');
         assert!(typed.is_empty(), "{} events for x", typed.len());
+    }
+}
+
+#[cfg(test)]
+mod menu_loop_tests {
+    use std::{mem, ptr};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardState, SetKeyboardState, VIRTUAL_KEY, VK_LMENU, VK_MENU, VK_SPACE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, PeekMessageW, PostMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+        WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_KILLFOCUS, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN,
+    };
+
+    use super::{KeyEventBuilder, MessageAsKeyEvent};
+    use crate::event::ElementState;
+    use crate::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+    use crate::platform_impl::platform::event_loop::ProcResult;
+    use crate::platform_impl::platform::util;
+
+    const ALT_SPACE: [VIRTUAL_KEY; 3] = [VK_MENU, VK_LMENU, VK_SPACE];
+
+    /// This thread's keyboard state with some keys down, until it is dropped, which puts back the
+    /// state from before (also when a test panics).
+    struct KeysHeld([u8; 256]);
+
+    impl KeysHeld {
+        fn new(held: &[VIRTUAL_KEY]) -> Self {
+            let mut before = [0u8; 256];
+            assert_ne!(unsafe { GetKeyboardState(before.as_mut_ptr()) }, 0);
+            let mut state = [0u8; 256];
+            for &vk in held {
+                state[vk as usize] = 0x80;
+            }
+            assert_ne!(unsafe { SetKeyboardState(state.as_ptr()) }, 0);
+            KeysHeld(before)
+        }
+    }
+
+    impl Drop for KeysHeld {
+        fn drop(&mut self) {
+            let restored = unsafe { SetKeyboardState(self.0.as_ptr()) } != 0;
+            if !std::thread::panicking() {
+                assert!(restored, "the keyboard state is put back");
+            }
+        }
+    }
+
+    /// `msg` through a new builder while this thread's keyboard state has `held` down.
+    fn events_with_keys_held(msg: u32, held: &[VIRTUAL_KEY]) -> Vec<MessageAsKeyEvent> {
+        let _held = KeysHeld::new(held);
+        let builder = KeyEventBuilder::default();
+        let mut result = ProcResult::DefWindowProc(0);
+        builder.process_message(0, msg, 0, 0, &mut result)
+    }
+
+    /// Alt+Space pressed while its character (`char_msg`, the Space's `WM_SYSCHAR` or a
+    /// `WM_SYSDEADCHAR`) is still queued, then `interrupt` (a menu opening or focus loss), then
+    /// the character: the events for the interruption and for the character.
+    fn char_after(
+        char_msg: u32,
+        interrupt: u32,
+    ) -> (Vec<MessageAsKeyEvent>, Vec<MessageAsKeyEvent>) {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let window: HWND = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                0,
+                util::get_instance_handle(),
+                ptr::null(),
+            )
+        };
+        assert_ne!(window, 0);
+        // Repeat count 1, Space's scan code, Alt down (context code).
+        let lparam = (1 | 0x39 << 16 | 1 << 29) as LPARAM;
+        assert_ne!(unsafe { PostMessageW(window, char_msg, ' ' as WPARAM, lparam) }, 0);
+        let builder = KeyEventBuilder::default();
+        let mut result = ProcResult::DefWindowProc(0);
+        let pressed =
+            builder.process_message(window, WM_SYSKEYDOWN, VK_SPACE as WPARAM, lparam, &mut result);
+        assert!(pressed.is_empty(), "the press waits for its character");
+        let interrupted = {
+            let _held = KeysHeld::new(&ALT_SPACE);
+            builder.process_message(window, interrupt, 0, 0, &mut result)
+        };
+        let mut msg: MSG = unsafe { mem::zeroed() };
+        assert_ne!(unsafe { PeekMessageW(&mut msg, window, char_msg, char_msg, PM_REMOVE) }, 0);
+        let typed =
+            builder.process_message(window, msg.message, msg.wParam, msg.lParam, &mut result);
+        unsafe { DestroyWindow(window) };
+        (interrupted, typed)
+    }
+
+    fn assert_releases_alt_and_space(events: &[MessageAsKeyEvent]) {
+        assert!(
+            events.iter().all(|e| e.is_synthetic && e.event.state == ElementState::Released),
+            "every event is a synthetic release"
+        );
+        let alt = events.iter().filter(|e| e.event.logical_key == Key::Named(NamedKey::Alt));
+        assert_eq!(alt.count(), 1, "one release of Alt");
+        let space =
+            events.iter().filter(|e| e.event.physical_key == PhysicalKey::Code(KeyCode::Space));
+        assert_eq!(space.count(), 1, "one release of Space");
+        assert_eq!(events.len(), 2, "no release of a key that is not held");
+    }
+
+    #[test]
+    fn a_character_after_a_menu_opens_does_not_press_its_key_again() {
+        let (released, typed) = char_after(WM_SYSCHAR, WM_ENTERMENULOOP);
+        assert_releases_alt_and_space(&released);
+        assert!(typed.is_empty(), "{} events for the character after its release", typed.len());
+    }
+
+    #[test]
+    fn a_character_after_focus_loss_does_not_press_its_key_again() {
+        let (released, typed) = char_after(WM_SYSCHAR, WM_KILLFOCUS);
+        assert_releases_alt_and_space(&released);
+        assert!(typed.is_empty(), "{} events for the character after its release", typed.len());
+    }
+
+    #[test]
+    fn a_dead_character_after_a_menu_opens_is_dropped() {
+        let (released, typed) = char_after(WM_SYSDEADCHAR, WM_ENTERMENULOOP);
+        assert_releases_alt_and_space(&released);
+        assert!(typed.is_empty(), "{} events for the dead character", typed.len());
+    }
+
+    #[test]
+    fn opening_a_menu_releases_the_keys_held() {
+        // Alt+Space opens the window menu with both keys down; their releases go to the menu.
+        assert_releases_alt_and_space(&events_with_keys_held(WM_ENTERMENULOOP, &ALT_SPACE));
+    }
+
+    #[test]
+    fn closing_a_menu_sends_no_key_events() {
+        // Keys still held when the menu closes are not pressed again; their releases arrive as
+        // ordinary key-up messages.
+        let events = events_with_keys_held(WM_EXITMENULOOP, &ALT_SPACE);
+        assert!(events.is_empty(), "{} events when the menu closes", events.len());
     }
 }
