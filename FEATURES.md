@@ -146,6 +146,7 @@ If your PR makes notable changes to Winit's features, please update this section
 * Window urgency
 * X11 Window Class
 * X11 Override Redirect Flag
+* `WindowAttributesExtX11::with_skip_taskbar` keeps a window off the taskbar.
 * GTK Theme Variant
 * Base window size
 * Setting the X11 parent window

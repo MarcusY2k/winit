@@ -87,6 +87,7 @@ pub struct X11WindowAttributes {
     pub base_size: Option<Size>,
     pub override_redirect: bool,
     pub x11_window_types: Vec<XWindowType>,
+    pub skip_taskbar: bool,
 
     /// The parent window to embed this window into.
     pub embed_window: Option<x11rb::protocol::xproto::Window>,
@@ -105,6 +106,7 @@ impl Default for PlatformSpecificWindowAttributes {
                 base_size: None,
                 override_redirect: false,
                 x11_window_types: vec![XWindowType::Normal],
+                skip_taskbar: false,
                 embed_window: None,
             },
         }
