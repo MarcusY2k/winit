@@ -81,6 +81,15 @@ changelog entry.
   closed. A window that leaves exclusive fullscreen without `set_fullscreen`, such as through the
   Exit Full Screen menu item, also releases the display, and a change to exclusive fullscreen on
   another monitor releases the display of the first one.
+- On macOS, a `set_maximized` call made while the window enters fullscreen is applied when it
+  leaves fullscreen instead of being replaced by the window's zoom at the start of the
+  transition. While the window is fullscreen or a fullscreen transition waits or runs, the last
+  `set_maximized` call applies when the window is windowed again, even when it matches the
+  window's zoom, and a call made while leaving fullscreen no longer zooms the window during the
+  transition. A window created with both `with_fullscreen` and `with_maximized` is maximized when
+  it leaves fullscreen. When the window is created with borderless fullscreen on the current
+  monitor while it is on no monitor, a later failed fullscreen enter is no longer retried as the
+  initial fullscreen.
 - On Windows, keys held when a menu opens (the window menu that Alt+Space opens, a menu bar or a
   popup menu) get a synthetic release and the modifiers are cleared, as when the window loses
   focus. The menu takes their key-ups, so Alt and Space stayed pressed after it closed. A key

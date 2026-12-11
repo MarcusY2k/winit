@@ -139,6 +139,65 @@ impl FullscreenToggleState {
             None
         }
     }
+
+    /// Whether a toggle or a retry is recorded, started or not.
+    fn is_recorded(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+}
+
+/// Whether the fullscreen the window was created with (`requested`) is still being entered after
+/// `set_fullscreen` ran for it. `set_fullscreen` returns without sending a toggle when it can't
+/// enter fullscreen, for example borderless fullscreen on the current monitor while the window is
+/// on no monitor. A later failed enter is then not retried as the initial fullscreen.
+fn initial_fullscreen_sent(requested: bool, toggle: &FullscreenToggleState) -> bool {
+    requested && toggle.is_recorded()
+}
+
+/// The maximized state that `windowWillEnterFullScreen:` records for the exit. When
+/// `set_fullscreen` recorded the fullscreen state (`fullscreen_recorded`), it recorded the
+/// window's zoom before it sent the toggle, and `set_maximized` changes that state while the
+/// enter waits, so `recorded` is kept. Otherwise the enter came from the window's fullscreen
+/// button or menu item, and the window's zoom (`is_zoomed`) is recorded.
+fn maximized_on_enter(
+    fullscreen_recorded: bool,
+    recorded: bool,
+    is_zoomed: impl FnOnce() -> bool,
+) -> bool {
+    if fullscreen_recorded {
+        recorded
+    } else {
+        is_zoomed()
+    }
+}
+
+/// What `set_maximized` does with the state asked for.
+#[derive(Debug, PartialEq)]
+enum MaximizeAction {
+    /// Record the state for `restore_state_from_fullscreen`, without zooming the window.
+    Record,
+    /// Zoom or unzoom the window.
+    Zoom,
+    /// Nothing: the window's zoom already matches.
+    Keep,
+}
+
+/// While the window is fullscreen or a native transition waits or runs (`fullscreen_pending`),
+/// `set_maximized` records the state to restore when the window leaves fullscreen or an enter is
+/// undone, even when it matches the window's zoom, so a later call replaces an earlier one.
+/// Otherwise it zooms the window when the window's zoom (`is_zoomed`) differs from `maximized`.
+fn maximize_action(
+    fullscreen_pending: bool,
+    maximized: bool,
+    is_zoomed: impl FnOnce() -> bool,
+) -> MaximizeAction {
+    if fullscreen_pending {
+        MaximizeAction::Record
+    } else if is_zoomed() == maximized {
+        MaximizeAction::Keep
+    } else {
+        MaximizeAction::Zoom
+    }
 }
 
 /// Returns whether a fullscreen change must wait for a pending or running native transition.
@@ -147,6 +206,19 @@ fn fullscreen_change_must_wait(
     toggle: &FullscreenToggleState,
 ) -> bool {
     in_fullscreen_transition || toggle.is_waiting()
+}
+
+/// Whether `set_maximized` records the state for `restore_state_from_fullscreen` instead of
+/// zooming the window: while a fullscreen state is recorded (`fullscreen_recorded`), and while a
+/// native transition waits or runs. `set_fullscreen` clears the recorded state before it sends
+/// the toggle out of fullscreen, so the exit is pending only in `toggle` and
+/// `in_fullscreen_transition`.
+fn fullscreen_pending(
+    fullscreen_recorded: bool,
+    in_fullscreen_transition: bool,
+    toggle: &FullscreenToggleState,
+) -> bool {
+    fullscreen_recorded || fullscreen_change_must_wait(in_fullscreen_transition, toggle)
 }
 
 /// Where a toggle whose transition didn't start in time left the window.
@@ -319,8 +391,9 @@ pub(crate) struct State {
     /// bar in exclusive fullscreen but want to restore the original options when
     /// transitioning back to borderless fullscreen.
     save_presentation_opts: Cell<Option<NSApplicationPresentationOptions>>,
-    // This is set when WindowAttributes::with_fullscreen was set,
-    // see comments of `window_did_fail_to_enter_fullscreen`
+    // This is set when WindowAttributes::with_fullscreen was set and the
+    // initial `set_fullscreen` sent a toggle, until that fullscreen is entered
+    // or given up, see comments of `window_did_fail_to_enter_fullscreen`
     initial_fullscreen: Cell<bool>,
     /// This field tracks the current fullscreen state of the window
     /// (as seen by `WindowDelegate`).
@@ -471,7 +544,11 @@ declare_class!(
         fn window_will_enter_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowWillEnterFullScreen:");
 
-            self.ivars().maximized.set(self.is_zoomed());
+            let fullscreen_recorded = self.ivars().fullscreen.borrow().is_some();
+            let maximized = maximized_on_enter(fullscreen_recorded, self.ivars().maximized.get(), || {
+                self.is_zoomed()
+            });
+            self.ivars().maximized.set(maximized);
             let mut fullscreen = self.ivars().fullscreen.borrow_mut();
             match &*fullscreen {
                 // Exclusive mode sets the state in `set_fullscreen` as the user
@@ -1113,6 +1190,11 @@ impl WindowDelegate {
 
         // Set fullscreen mode after we setup everything
         delegate.set_fullscreen(attrs.fullscreen.map(Into::into));
+        let initial_fullscreen = initial_fullscreen_sent(
+            delegate.ivars().initial_fullscreen.get(),
+            &delegate.ivars().fullscreen_toggle,
+        );
+        delegate.ivars().initial_fullscreen.set(initial_fullscreen);
 
         // Setting the window as key has to happen *after* we set the fullscreen
         // state, since otherwise we'll briefly see the window at normal size
@@ -1660,9 +1742,11 @@ impl WindowDelegate {
         };
     }
 
-    /// This is called when the window is exiting fullscreen, whether by the
+    /// This is called when the window has left fullscreen, whether by the
     /// user clicking on the green fullscreen button or programmatically by
-    /// `toggleFullScreen:`
+    /// `toggleFullScreen:`, and when an enter that didn't happen is undone.
+    /// It applies the recorded maximized state even while the transition
+    /// that ended is still marked as running.
     pub(crate) fn restore_state_from_fullscreen(&self) {
         self.ivars().fullscreen.replace(None);
 
@@ -1670,7 +1754,7 @@ impl WindowDelegate {
         let mask = self.saved_style();
 
         self.set_style_mask(mask);
-        self.set_maximized(maximized);
+        self.apply_maximized(false, maximized);
     }
 
     #[inline]
@@ -1694,11 +1778,32 @@ impl WindowDelegate {
 
     #[inline]
     pub fn set_maximized(&self, maximized: bool) {
+        let ivars = self.ivars();
+        let pending = fullscreen_pending(
+            ivars.fullscreen.borrow().is_some(),
+            ivars.in_fullscreen_transition.get(),
+            &ivars.fullscreen_toggle,
+        );
+        self.apply_maximized(pending, maximized);
+    }
+
+    /// Records `maximized` for `restore_state_from_fullscreen` while fullscreen is pending
+    /// (`fullscreen_pending`), and zooms or unzooms the window otherwise.
+    fn apply_maximized(&self, fullscreen_pending: bool, maximized: bool) {
         let mtm = MainThreadMarker::from(self);
-        let is_zoomed = self.is_zoomed();
-        if is_zoomed == maximized {
-            return;
-        };
+        let mut is_zoomed = false;
+        match maximize_action(fullscreen_pending, maximized, || {
+            is_zoomed = self.is_zoomed();
+            is_zoomed
+        }) {
+            MaximizeAction::Record => {
+                // `restore_state_from_fullscreen` applies it.
+                self.ivars().maximized.set(maximized);
+                return;
+            },
+            MaximizeAction::Keep => return,
+            MaximizeAction::Zoom => (),
+        }
 
         // Save the standard frame sized if it is not zoomed
         if !is_zoomed {
@@ -1706,11 +1811,6 @@ impl WindowDelegate {
         }
 
         self.ivars().maximized.set(maximized);
-
-        if self.ivars().fullscreen.borrow().is_some() {
-            // Handle it in window_did_exit_fullscreen
-            return;
-        }
 
         if self.window().styleMask().contains(NSWindowStyleMask::Resizable) {
             // Just use the native zoom if resizable
@@ -1880,8 +1980,8 @@ impl WindowDelegate {
 
         match (old_fullscreen, fullscreen) {
             (None, Some(fullscreen)) => {
-                // `windowWillEnterFullScreen:` records this again; recording it here keeps it
-                // for an exit when that notification doesn't come.
+                // Recorded before the toggle for the exit. `windowWillEnterFullScreen:` keeps it,
+                // and `set_maximized` changes it while the enter waits or runs.
                 self.ivars().maximized.set(self.is_zoomed());
 
                 // `toggleFullScreen` doesn't work if the `StyleMask` is none, so we
@@ -2569,6 +2669,87 @@ mod tests {
         assert_eq!(after_failed_enter(true, false), AfterFailedEnter::Retry);
         assert_eq!(after_failed_enter(true, true), AfterFailedEnter::Abandon);
         assert_eq!(after_failed_enter(false, false), AfterFailedEnter::Abandon);
+    }
+
+    #[test]
+    fn an_initial_fullscreen_that_sent_no_toggle_is_not_retried() {
+        let state = FullscreenToggleState::default();
+        assert!(!initial_fullscreen_sent(true, &state), "set_fullscreen returned early");
+        assert_eq!(
+            after_failed_enter(initial_fullscreen_sent(true, &state), false),
+            AfterFailedEnter::Abandon,
+        );
+
+        state.send(toggle(None), || (), || ());
+        assert!(initial_fullscreen_sent(true, &state));
+        assert!(!initial_fullscreen_sent(false, &state));
+        assert!(state.start());
+        assert!(initial_fullscreen_sent(true, &state), "a started toggle is still recorded");
+        assert!(state.finish().is_some());
+        assert!(!initial_fullscreen_sent(true, &state), "the toggle ended before the check");
+
+        let retry_scheduled = Cell::new(false);
+        state.send(toggle(None), || retry_scheduled.set(true), || ());
+        assert!(retry_scheduled.get());
+        assert!(initial_fullscreen_sent(true, &state), "a scheduled retry is recorded");
+    }
+
+    #[test]
+    fn a_maximize_waits_while_fullscreen_is_recorded_or_a_transition_is_pending() {
+        let state = FullscreenToggleState::default();
+        assert!(!fullscreen_pending(false, false, &state));
+        assert!(fullscreen_pending(true, false, &state));
+        assert!(fullscreen_pending(false, true, &state), "a running exit");
+
+        // `set_fullscreen(None)` cleared the recorded state and sent the toggle out.
+        state.send(toggle(Some(Fullscreen::Borderless(None))), || (), || ());
+        assert!(fullscreen_pending(false, false, &state), "an exit waiting to start");
+        assert!(state.time_out().is_some());
+        assert!(!fullscreen_pending(false, false, &state), "the toggle timed out");
+    }
+
+    #[test]
+    fn an_enter_set_fullscreen_sent_keeps_the_maximized_state_recorded_for_it() {
+        let zoom_reads = Cell::new(0);
+        let is_zoomed = |zoomed| {
+            let zoom_reads = &zoom_reads;
+            move || {
+                zoom_reads.set(zoom_reads.get() + 1);
+                zoomed
+            }
+        };
+        // `set_maximized(true)` while the enter waited; the window isn't zoomed yet.
+        assert!(maximized_on_enter(true, true, is_zoomed(false)));
+        assert!(!maximized_on_enter(true, false, is_zoomed(true)));
+        assert_eq!(zoom_reads.get(), 0, "the window's zoom isn't read");
+
+        // An enter from the fullscreen button records the window's zoom.
+        assert!(maximized_on_enter(false, false, is_zoomed(true)));
+        assert!(!maximized_on_enter(false, true, is_zoomed(false)));
+        assert_eq!(zoom_reads.get(), 2);
+    }
+
+    #[test]
+    fn set_maximized_records_every_request_while_fullscreen_is_pending() {
+        let zoom_reads = Cell::new(0);
+        let is_zoomed = |zoomed| {
+            let zoom_reads = &zoom_reads;
+            move || {
+                zoom_reads.set(zoom_reads.get() + 1);
+                zoomed
+            }
+        };
+        // A zoomed window entering fullscreen: `set_maximized(false)` then `set_maximized(true)`.
+        // The second request matches the window's zoom but must still replace the first.
+        assert_eq!(maximize_action(true, false, is_zoomed(true)), MaximizeAction::Record);
+        assert_eq!(maximize_action(true, true, is_zoomed(true)), MaximizeAction::Record);
+        assert_eq!(zoom_reads.get(), 0, "the window's zoom isn't read while fullscreen is pending");
+
+        assert_eq!(maximize_action(false, true, is_zoomed(true)), MaximizeAction::Keep);
+        assert_eq!(maximize_action(false, false, is_zoomed(false)), MaximizeAction::Keep);
+        assert_eq!(maximize_action(false, true, is_zoomed(false)), MaximizeAction::Zoom);
+        assert_eq!(maximize_action(false, false, is_zoomed(true)), MaximizeAction::Zoom);
+        assert_eq!(zoom_reads.get(), 4);
     }
 
     /// Checks when a fullscreen change must wait for a toggle or retry.
