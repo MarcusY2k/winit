@@ -116,6 +116,7 @@ pub struct UnownedWindow {
     root: xproto::Window,               // never changes
     #[allow(dead_code)]
     screen_id: i32, // never changes
+    skip_taskbar: bool,                 // never changes
     selected_cursor: Mutex<SelectedCursor>,
     cursor_grabbed_mode: Mutex<CursorGrabMode>,
     #[allow(clippy::mutex_atomic)]
@@ -344,6 +345,7 @@ impl UnownedWindow {
             visual,
             root,
             screen_id,
+            skip_taskbar: window_attrs.platform_specific.x11.skip_taskbar,
             selected_cursor: Default::default(),
             cursor_grabbed_mode: Mutex::new(CursorGrabMode::None),
             cursor_visible: Mutex::new(true),
@@ -418,6 +420,10 @@ impl UnownedWindow {
 
             leap!(window.set_window_types(window_attrs.platform_specific.x11.x11_window_types))
                 .ignore_error();
+
+            if let Some(flusher) = leap!(window.set_skip_taskbar_state()) {
+                flusher.ignore_error()
+            }
 
             // Set size hints.
             let mut min_inner_size =
@@ -626,6 +632,42 @@ impl UnownedWindow {
             xproto::PropMode::REPLACE,
             &atoms,
         )
+    }
+
+    /// Adds `_NET_WM_STATE_SKIP_TASKBAR` to the window's `_NET_WM_STATE` when the window was
+    /// built with `skip_taskbar`, keeping the states already there. EWMH has a client write the
+    /// property itself while the window is unmapped; the window manager reads it when the window
+    /// is mapped and may remove it when the window is withdrawn.
+    fn set_skip_taskbar_state(&self) -> Result<Option<VoidCookie<'_>>, X11Error> {
+        if !self.skip_taskbar {
+            return Ok(None);
+        }
+        let atoms = self.xconn.atoms();
+        let state_atom = atoms[_NET_WM_STATE];
+        let skip_atom = atoms[_NET_WM_STATE_SKIP_TASKBAR];
+        let atom_type = xproto::Atom::from(xproto::AtomEnum::ATOM);
+        // A `_NET_WM_STATE` of another type or format is not a state list, so it is replaced.
+        let mut states: Vec<xproto::Atom> =
+            match self.xconn.get_property(self.xwindow, state_atom, atom_type) {
+                Ok(states) => states,
+                Err(util::GetPropertyError::X11rbError(err)) => {
+                    return Err(util::GetPropertyError::X11rbError(err).into())
+                },
+                Err(_) => Vec::new(),
+            };
+        if states.contains(&skip_atom) {
+            return Ok(None);
+        }
+        states.push(skip_atom);
+        self.xconn
+            .change_property(
+                self.xwindow,
+                state_atom,
+                atom_type,
+                xproto::PropMode::REPLACE,
+                &states,
+            )
+            .map(Some)
     }
 
     pub fn set_theme_inner(&self, theme: Option<Theme>) -> Result<VoidCookie<'_>, X11Error> {
@@ -1131,6 +1173,11 @@ impl UnownedWindow {
         }
 
         if visible {
+            if let Some(flusher) =
+                self.set_skip_taskbar_state().expect("Failed to set `_NET_WM_STATE_SKIP_TASKBAR`")
+            {
+                flusher.ignore_error();
+            }
             self.xconn
                 .xcb_connection()
                 .map_window(self.xwindow)
@@ -1142,6 +1189,12 @@ impl UnownedWindow {
                     &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
                 )
                 .expect_then_ignore_error("Failed to call `xcb_configure_window`");
+            if self.skip_taskbar {
+                // A window manager still withdrawing the window from an earlier unmap may remove
+                // `_NET_WM_STATE` after the write above. It handles this request after the map.
+                self.toggle_atom(_NET_WM_STATE_SKIP_TASKBAR, true)
+                    .expect_then_ignore_error("Failed to set `_NET_WM_STATE_SKIP_TASKBAR`");
+            }
             self.xconn.flush_requests().expect("Failed to call XMapRaised");
             shared_state.visibility = Visibility::YesWait;
         } else {
@@ -1949,5 +2002,140 @@ fn cast_size_to_hint(size: Size, scale_factor: f64) -> (i32, i32) {
     match size {
         Size::Physical(size) => cast_physical_size_to_hint(size),
         Size::Logical(size) => size.to_physical::<i32>(scale_factor).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use x11rb::xcb_ffi::XCBConnection;
+
+    use super::*;
+    use crate::event_loop::EventLoop;
+    use crate::platform::x11::{EventLoopBuilderExtX11, WindowAttributesExtX11};
+
+    fn unowned(window: &crate::window::Window) -> &UnownedWindow {
+        match &window.window {
+            crate::platform_impl::Window::X(window) => window,
+            #[allow(unreachable_patterns)]
+            _ => panic!("the test window is not an X11 window"),
+        }
+    }
+
+    /// The window's `_NET_WM_STATE` atoms, empty when the property is absent.
+    fn net_wm_state(window: &UnownedWindow) -> Vec<xproto::Atom> {
+        let atoms = window.xconn.atoms();
+        let atom_type = xproto::Atom::from(xproto::AtomEnum::ATOM);
+        match window.xconn.get_property(window.xwindow, atoms[_NET_WM_STATE], atom_type) {
+            Ok(states) => states,
+            Err(err) if err.is_actual_property_type(x11rb::NONE) => Vec::new(),
+            Err(err) => panic!("reading _NET_WM_STATE failed: {err}"),
+        }
+    }
+
+    #[test]
+    fn skip_taskbar_state_is_written_before_each_map() {
+        // Runs against an X server without a window manager, for example under `xvfb-run`: the
+        // test removes `_NET_WM_STATE` itself, as a window manager does on withdrawal.
+        if std::env::var_os("DISPLAY").is_none() {
+            eprintln!("skipped: DISPLAY is not set");
+            return;
+        }
+        let (watcher, screen) = XCBConnection::connect(None).expect("second X connection");
+        let root = watcher.setup().roots[screen].root;
+        let select = |mask| {
+            watcher
+                .change_window_attributes(
+                    root,
+                    &xproto::ChangeWindowAttributesAux::new().event_mask(mask),
+                )
+                .unwrap()
+                .check()
+        };
+        // Only one client can select `SubstructureRedirect` on the root, and a window manager
+        // does.
+        if select(xproto::EventMask::SUBSTRUCTURE_REDIRECT).is_err() {
+            eprintln!("skipped: a window manager is running on DISPLAY");
+            return;
+        }
+        // A window manager sees client messages to the root through `SubstructureRedirect`; the
+        // watcher sees the same messages through `SubstructureNotify`.
+        select(xproto::EventMask::SUBSTRUCTURE_NOTIFY).expect("watch the root window");
+
+        let event_loop =
+            EventLoop::builder().with_x11().with_any_thread(true).build().expect("X11 event loop");
+        #[allow(deprecated)]
+        let panel = event_loop
+            .create_window(
+                crate::window::Window::default_attributes()
+                    .with_visible(false)
+                    .with_skip_taskbar(true),
+            )
+            .expect("skip-taskbar window");
+        #[allow(deprecated)]
+        let plain = event_loop
+            .create_window(crate::window::Window::default_attributes().with_visible(false))
+            .expect("plain window");
+        let (panel, plain) = (unowned(&panel), unowned(&plain));
+        let atoms = panel.xconn.atoms();
+        let (state, skip, above) =
+            (atoms[_NET_WM_STATE], atoms[_NET_WM_STATE_SKIP_TASKBAR], atoms[_NET_WM_STATE_ABOVE]);
+
+        assert_eq!(net_wm_state(panel), [skip], "not written before the first map");
+        assert!(!net_wm_state(plain).contains(&skip), "written without being asked for");
+
+        panel.set_visible(true);
+        panel.set_visible(false);
+        panel
+            .xconn
+            .xcb_connection()
+            .delete_property(panel.xwindow, state)
+            .unwrap()
+            .check()
+            .unwrap();
+        panel
+            .xconn
+            .change_property(
+                panel.xwindow,
+                state,
+                xproto::Atom::from(xproto::AtomEnum::ATOM),
+                xproto::PropMode::REPLACE,
+                &[above],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        panel.set_visible(true);
+        assert_eq!(net_wm_state(panel), [above, skip], "not restored, or other states dropped");
+
+        // Drop the messages of the shows above.
+        panel.xconn.xcb_connection().get_input_focus().unwrap().reply().unwrap();
+        watcher.get_input_focus().unwrap().reply().unwrap();
+        while watcher.poll_for_event().unwrap().is_some() {}
+
+        panel.set_visible(false);
+        panel.set_visible(true);
+        assert_eq!(net_wm_state(panel), [above, skip], "added twice");
+
+        plain.set_visible(true);
+        assert!(!net_wm_state(plain).contains(&skip), "added on map without being asked for");
+
+        // Both round trips finish after the server has handled the windows' earlier requests.
+        panel.xconn.xcb_connection().get_input_focus().unwrap().reply().unwrap();
+        watcher.get_input_focus().unwrap().reply().unwrap();
+        let mut requests = Vec::new();
+        while let Some(event) = watcher.poll_for_event().unwrap() {
+            if let x11rb::protocol::Event::ClientMessage(message) = event {
+                if message.type_ == state {
+                    let data = message.data.as_data32();
+                    requests.push((message.window, data[0], data[1]));
+                }
+            }
+        }
+        let add = util::StateOperation::Add as u32;
+        assert_eq!(
+            requests,
+            [(panel.xwindow, add, skip)],
+            "the state is not requested once after each map of the skip-taskbar window only"
+        );
     }
 }

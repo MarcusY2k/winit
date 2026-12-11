@@ -164,6 +164,18 @@ pub trait WindowAttributesExtX11 {
     /// Build window with `_NET_WM_WINDOW_TYPE` hints; defaults to `Normal`.
     fn with_x11_window_type(self, x11_window_type: Vec<WindowType>) -> Self;
 
+    /// Keeps the window off the taskbar with the `_NET_WM_STATE_SKIP_TASKBAR` state; defaults to
+    /// `false`.
+    ///
+    /// The state is written before the window is mapped, and again each time
+    /// [`Window::set_visible`]`(true)` maps it, since a window manager may drop `_NET_WM_STATE`
+    /// when a window is unmapped. Taskbars that follow the
+    /// [EWMH state](https://specifications.freedesktop.org/wm-spec/latest/ar01s05.html#id-1.6.8)
+    /// then leave it out, which a `Utility` window type alone does not do on every desktop.
+    ///
+    /// [`Window::set_visible`]: crate::window::Window::set_visible
+    fn with_skip_taskbar(self, skip: bool) -> Self;
+
     /// Build window with base size hint.
     ///
     /// ```
@@ -224,6 +236,12 @@ impl WindowAttributesExtX11 for WindowAttributes {
     #[inline]
     fn with_x11_window_type(mut self, x11_window_types: Vec<WindowType>) -> Self {
         self.platform_specific.x11.x11_window_types = x11_window_types;
+        self
+    }
+
+    #[inline]
+    fn with_skip_taskbar(mut self, skip: bool) -> Self {
+        self.platform_specific.x11.skip_taskbar = skip;
         self
     }
 
