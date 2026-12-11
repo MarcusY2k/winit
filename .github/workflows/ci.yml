@@ -164,11 +164,13 @@ jobs:
     - name: Pin dependencies without a `rust-version` for Rust 1.70
       # These crates declare no `rust-version`, so the resolver above can't skip their releases
       # that need a newer compiler. combine 4.6.10 uses `core::error`, stable since Rust 1.81.
-      # ab_glyph 0.2.33 uses edition 2024, which needs Rust 1.85.
+      # ab_glyph 0.2.33 uses edition 2024, which needs Rust 1.85. ab_glyph 0.2.32 does not
+      # compile against owned_ttf_parser 0.25.3, which made the `face` field it reads private.
       if: matrix.toolchain == '1.70.0'
       run: |
            cargo update -p combine --precise 4.6.9
            cargo update -p ab_glyph --precise 0.2.32
+           cargo update -p owned_ttf_parser --precise 0.25.1
 
     - name: Install GCC Multilib
       if: (matrix.platform.os == 'ubuntu-latest') && contains(matrix.platform.target, 'i686')
