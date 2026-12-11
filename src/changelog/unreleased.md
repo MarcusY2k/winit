@@ -64,6 +64,18 @@ changelog entry.
 - On macOS, a `set_fullscreen` call made before the fullscreen transition an earlier one started
   is no longer dropped, so leaving fullscreen right after entering it no longer leaves the window
   fullscreen.
+- On macOS, when the window doesn't start a fullscreen transition that `set_fullscreen` asked for
+  within a second, `Window::fullscreen` reports the window's real state again, and an exclusive
+  display whose window stayed windowed is released, so a change asked for in the meantime no
+  longer toggles the window the wrong way. A failed enter also releases an exclusive display and
+  puts back the presentation options that `set_fullscreen` changed for a borderless game, except
+  while the fullscreen the window was created with is retried. A failed exit keeps the window
+  fullscreen in `Window::fullscreen`. After either failure, the change asked for in the meantime
+  is made instead of being dropped. A `set_fullscreen` call made while the initial fullscreen
+  transition waits to be retried waits for the retry and replaces it, and `set_simple_fullscreen`
+  returns `false` while a native fullscreen transition waits to start or runs. Closing the window
+  cancels a pending fullscreen timeout or retry. If the enter hadn't finished, closing releases
+  any exclusive display captured for it and puts back any presentation options it changed.
 - On Windows, keys held when a menu opens (the window menu that Alt+Space opens, a menu bar or a
   popup menu) get a synthetic release and the modifiers are cleared, as when the window loses
   focus. The menu takes their key-ups, so Alt and Space stayed pressed after it closed. A key
