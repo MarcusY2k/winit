@@ -76,6 +76,11 @@ changelog entry.
   returns `false` while a native fullscreen transition waits to start or runs. Closing the window
   cancels a pending fullscreen timeout or retry. If the enter hadn't finished, closing releases
   any exclusive display captured for it and puts back any presentation options it changed.
+- On macOS, closing a window in exclusive fullscreen releases the display it captured and restores
+  the display mode. The display stayed captured, in the window's video mode, after the window
+  closed. A window that leaves exclusive fullscreen without `set_fullscreen`, such as through the
+  Exit Full Screen menu item, also releases the display, and a change to exclusive fullscreen on
+  another monitor releases the display of the first one.
 - On Windows, keys held when a menu opens (the window menu that Alt+Space opens, a menu bar or a
   popup menu) get a synthetic release and the modifiers are cleared, as when the window loses
   focus. The menu takes their key-ups, so Alt and Space stayed pressed after it closed. A key
