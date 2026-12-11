@@ -79,7 +79,9 @@ impl Default for PlatformSpecificWindowAttributes {
 }
 
 /// A `toggleFullScreen:` that `set_fullscreen` sent, with what it needs to undo the change when
-/// the window doesn't make the transition.
+/// the window doesn't make the transition. An exit from exclusive fullscreen that
+/// `set_fullscreen` didn't ask for is recorded the same way, already started
+/// (`native_exit_toggle`), with the state it left as `previous`.
 #[derive(Debug)]
 struct FullscreenToggle {
     /// `fullscreen` before `set_fullscreen` changed it for this toggle.
@@ -294,13 +296,71 @@ fn unstarted_toggle(
     }
 }
 
-/// Returns the enter toggle to undo when the window closes while an enter waits, runs or waits to
-/// be retried.
-fn fullscreen_enter_to_undo_on_close(
+/// The kind of fullscreen state recorded in `fullscreen`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RecordedFullscreen {
+    Windowed,
+    Borderless,
+    Exclusive,
+}
+
+impl RecordedFullscreen {
+    fn of(fullscreen: Option<&Fullscreen>) -> Self {
+        match fullscreen {
+            None => Self::Windowed,
+            Some(Fullscreen::Borderless(_)) => Self::Borderless,
+            Some(Fullscreen::Exclusive(_)) => Self::Exclusive,
+        }
+    }
+}
+
+/// Returns whether the window releases an exclusive display when its transition out of
+/// fullscreen starts. `set_fullscreen` releases the display and records the window as windowed
+/// before it asks for the exit, so a window still recorded as exclusive is leaving fullscreen
+/// another way, such as the Exit Full Screen menu item.
+fn exit_releases_exclusive_display(recorded: RecordedFullscreen) -> bool {
+    recorded == RecordedFullscreen::Exclusive
+}
+
+/// Returns the toggle recorded for an exit from `previous` that `set_fullscreen` didn't ask for.
+/// Its transition has started, so it doesn't time out, and a failed exit finds `previous`.
+fn native_exit_toggle(previous: Option<Fullscreen>) -> FullscreenToggle {
+    FullscreenToggle { previous, presentation_options: None, started: true }
+}
+
+/// Returns the monitor whose display a change from exclusive fullscreen on `old` to exclusive
+/// fullscreen on `new` releases: `old`, when it is another monitor. A video mode change on the
+/// same monitor keeps the display captured.
+fn exclusive_monitor_to_release<M: PartialEq>(old: Option<M>, new: &M) -> Option<M> {
+    old.filter(|old| old != new)
+}
+
+/// What a closing window undoes outside itself of its fullscreen state.
+#[derive(Debug, PartialEq)]
+enum FullscreenCleanupOnClose {
+    /// An enter waits, runs or waits to be retried: undo it, putting back the presentation
+    /// options it changed, if it changed them.
+    UndoEnter(Option<NSApplicationPresentationOptions>),
+    /// The window is in exclusive fullscreen: release the display it captured.
+    ReleaseDisplay,
+}
+
+/// Returns what the window undoes when it closes, given the toggle that was waiting, running or
+/// waiting to be retried (`toggle`) and the fullscreen state recorded (`recorded`). Undoing an
+/// enter also releases an exclusive display, so the display is released once.
+fn fullscreen_cleanup_on_close(
     toggle: Option<FullscreenToggle>,
-    fullscreen_recorded: bool,
-) -> Option<FullscreenToggle> {
-    toggle.filter(|toggle| fullscreen_recorded && toggle.previous.is_none())
+    recorded: RecordedFullscreen,
+) -> Option<FullscreenCleanupOnClose> {
+    let enter = toggle
+        .filter(|toggle| recorded != RecordedFullscreen::Windowed && toggle.previous.is_none());
+    match enter {
+        Some(toggle) => Some(FullscreenCleanupOnClose::UndoEnter(toggle.presentation_options)),
+        None if recorded == RecordedFullscreen::Exclusive => {
+            Some(FullscreenCleanupOnClose::ReleaseDisplay)
+        },
+        None => None,
+    }
 }
 
 #[derive(Debug)]
@@ -348,7 +408,8 @@ pub(crate) struct State {
     // The `toggleFullScreen:` that `set_fullscreen` sent last. Until the transition it asked for
     // starts (`windowWillEnterFullScreen` or `windowWillExitFullScreen`) or fails to, AppKit
     // drops a second `toggleFullScreen:`, so a change asked for then waits in
-    // `target_fullscreen`, as during a transition.
+    // `target_fullscreen`, as during a transition. Also holds an exit from exclusive fullscreen
+    // that `set_fullscreen` didn't ask for, until it ends or fails.
     fullscreen_toggle: FullscreenToggleState,
     standard_frame: Cell<Option<NSRect>>,
     is_simple_fullscreen: Cell<bool>,
@@ -386,9 +447,21 @@ declare_class!(
             // Cancel the pending fullscreen timeout or retry.
             let toggle = self.finish_fullscreen_toggle();
             self.ivars().target_fullscreen.replace(None);
-            let fullscreen_recorded = self.ivars().fullscreen.borrow().is_some();
-            if let Some(toggle) = fullscreen_enter_to_undo_on_close(toggle, fullscreen_recorded) {
-                self.undo_fullscreen_enter(toggle.presentation_options);
+            let recorded = RecordedFullscreen::of(self.ivars().fullscreen.borrow().as_ref());
+            if let Some(cleanup) = fullscreen_cleanup_on_close(toggle, recorded) {
+                match cleanup {
+                    FullscreenCleanupOnClose::UndoEnter(presentation_options) => {
+                        self.undo_fullscreen_enter(presentation_options);
+                    },
+                    FullscreenCleanupOnClose::ReleaseDisplay => {
+                        let fullscreen = self.ivars().fullscreen.borrow().clone();
+                        if let Some(Fullscreen::Exclusive(video_mode)) = fullscreen {
+                            restore_and_release_display(&video_mode.monitor());
+                        }
+                    },
+                }
+                // A later `set_fullscreen` on the closed window doesn't release the display again.
+                self.ivars().fullscreen.replace(None);
             }
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
@@ -503,6 +576,18 @@ declare_class!(
         fn window_will_exit_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowWillExitFullScreen:");
 
+            let fullscreen = self.ivars().fullscreen.borrow().clone();
+            if exit_releases_exclusive_display(RecordedFullscreen::of(fullscreen.as_ref())) {
+                if let Some(Fullscreen::Exclusive(video_mode)) = &fullscreen {
+                    restore_and_release_display(&video_mode.monitor());
+                    self.window().setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
+                    // Record the exit as `set_fullscreen` records its own, so that a failed exit
+                    // keeps the window in borderless fullscreen with borderless presentation
+                    // options, and closing during the exit doesn't release the display again.
+                    self.ivars().fullscreen.replace(None);
+                    self.ivars().fullscreen_toggle.send(native_exit_toggle(fullscreen), || (), || ());
+                }
+            }
             self.fullscreen_toggle_started();
             self.ivars().in_fullscreen_transition.set(true);
         }
@@ -1616,10 +1701,10 @@ impl WindowDelegate {
     }
 
     /// Records the fullscreen state the window stays in when a transition out of fullscreen
-    /// didn't happen. `previous` is the state before `set_fullscreen` asked for the exit.
-    /// `set_fullscreen` released an exclusive display before asking, so a window that was in
-    /// exclusive fullscreen is in borderless fullscreen now, with borderless presentation
-    /// options.
+    /// didn't happen. `previous` is the state before `set_fullscreen` asked for the exit, or
+    /// before an exit from exclusive fullscreen that it didn't ask for started. An exclusive
+    /// display was released when the exit started, so a window that was in exclusive fullscreen
+    /// is in borderless fullscreen now, with borderless presentation options.
     fn keep_fullscreen_after_failed_exit(&self, previous: Option<Fullscreen>) {
         let still = match fullscreen_after_failed_exit(previous) {
             FullscreenAfterFailedExit::KeepBorderless(monitor) => Fullscreen::Borderless(monitor),
@@ -1813,7 +1898,18 @@ impl WindowDelegate {
             // parameter, which is not consistent with the docs saying that it
             // takes a `NSDictionary`..
 
-            let display_id = video_mode.monitor().native_identifier();
+            let monitor = video_mode.monitor();
+            let display_id = monitor.native_identifier();
+
+            // Release the display of exclusive fullscreen on another monitor before this one is
+            // captured, since restoring the display configuration also undoes this mode.
+            let old_monitor = match &old_fullscreen {
+                Some(Fullscreen::Exclusive(old_video_mode)) => Some(old_video_mode.monitor()),
+                _ => None,
+            };
+            if let Some(old_monitor) = exclusive_monitor_to_release(old_monitor, &monitor) {
+                restore_and_release_display(&old_monitor);
+            }
 
             let mut fade_token = ffi::kCGDisplayFadeReservationInvalidToken;
 
@@ -2484,19 +2580,81 @@ mod tests {
     /// A pending enter can need cleanup even without saved presentation options.
     #[test]
     fn closing_undoes_a_pending_enter() {
-        assert!(fullscreen_enter_to_undo_on_close(Some(toggle(None)), true).is_some());
+        use FullscreenCleanupOnClose::UndoEnter;
+        use RecordedFullscreen::{Borderless, Windowed};
+
+        assert_eq!(
+            fullscreen_cleanup_on_close(Some(toggle(None)), Borderless),
+            Some(UndoEnter(None))
+        );
         let started = FullscreenToggle { started: true, ..toggle(None) };
-        assert!(fullscreen_enter_to_undo_on_close(Some(started), true).is_some());
+        assert_eq!(fullscreen_cleanup_on_close(Some(started), Borderless), Some(UndoEnter(None)));
         let exit = toggle(Some(Fullscreen::Borderless(None)));
-        assert!(fullscreen_enter_to_undo_on_close(Some(exit), true).is_none());
-        assert!(fullscreen_enter_to_undo_on_close(Some(toggle(None)), false).is_none());
-        assert!(fullscreen_enter_to_undo_on_close(None, true).is_none());
+        assert_eq!(fullscreen_cleanup_on_close(Some(exit), Borderless), None);
+        assert_eq!(fullscreen_cleanup_on_close(Some(toggle(None)), Windowed), None);
+        assert_eq!(fullscreen_cleanup_on_close(None, Borderless), None);
 
         let options = NSApplicationPresentationOptions::NSApplicationPresentationHideDock;
         let retry = FullscreenToggle { presentation_options: Some(options), ..toggle(None) };
-        let undone = fullscreen_enter_to_undo_on_close(Some(retry), true)
-            .expect("a pending initial fullscreen retry needs cleanup");
-        assert_eq!(undone.presentation_options, Some(options));
+        assert_eq!(
+            fullscreen_cleanup_on_close(Some(retry), Borderless),
+            Some(UndoEnter(Some(options))),
+            "a pending initial fullscreen retry needs cleanup",
+        );
+    }
+
+    /// Once the transition into exclusive fullscreen has ended, no toggle is recorded, and the
+    /// closing window still holds the display it captured.
+    #[test]
+    fn closing_releases_the_display_of_exclusive_fullscreen() {
+        use FullscreenCleanupOnClose::{ReleaseDisplay, UndoEnter};
+        use RecordedFullscreen::Exclusive;
+
+        assert_eq!(fullscreen_cleanup_on_close(None, Exclusive), Some(ReleaseDisplay));
+        // A toggle that isn't an enter undoes nothing, so the display is still released.
+        let exit = toggle(Some(Fullscreen::Borderless(None)));
+        assert_eq!(fullscreen_cleanup_on_close(Some(exit), Exclusive), Some(ReleaseDisplay));
+        // `set_fullscreen` released the display before it sent an exit from exclusive
+        // fullscreen and recorded the window as windowed, so closing during that exit doesn't
+        // release it again. Any `previous` marks the toggle as an exit; a test can't build the
+        // video mode of an exclusive one.
+        let exit = toggle(Some(Fullscreen::Borderless(None)));
+        assert_eq!(fullscreen_cleanup_on_close(Some(exit), RecordedFullscreen::Windowed), None);
+        // Undoing a pending enter releases the display itself, so it isn't released twice.
+        assert_eq!(
+            fullscreen_cleanup_on_close(Some(toggle(None)), Exclusive),
+            Some(UndoEnter(None))
+        );
+    }
+
+    /// An exit that `set_fullscreen` didn't ask for, such as one from the Exit Full Screen menu
+    /// item, finds the window still recorded as exclusive.
+    #[test]
+    fn an_exit_from_exclusive_fullscreen_releases_the_display_once() {
+        assert!(exit_releases_exclusive_display(RecordedFullscreen::Exclusive));
+        // `set_fullscreen` released the display before it asked for the exit.
+        assert!(!exit_releases_exclusive_display(RecordedFullscreen::Windowed));
+        assert!(!exit_releases_exclusive_display(RecordedFullscreen::Borderless));
+
+        // The exit is recorded with the state it left, as one from `set_fullscreen` is. Any
+        // `previous` stands in for exclusive fullscreen, whose video mode a test can't build.
+        let previous = Some(Fullscreen::Borderless(None));
+        let state = FullscreenToggleState::default();
+        state.send(native_exit_toggle(previous.clone()), || (), || ());
+        assert!(!state.is_waiting(), "a later change doesn't wait for a timeout");
+        assert!(state.time_out().is_none(), "the exit's transition has already started");
+        let exit = state.finish().expect("a failed exit finds the state the window left");
+        assert_eq!(exit.previous, previous);
+        // Closing during the exit releases nothing more: the window is recorded as windowed.
+        assert_eq!(fullscreen_cleanup_on_close(Some(exit), RecordedFullscreen::Windowed), None);
+    }
+
+    #[test]
+    fn exclusive_fullscreen_on_another_monitor_releases_the_old_display() {
+        assert_eq!(exclusive_monitor_to_release(Some(1), &2), Some(1));
+        // A new video mode on the same monitor keeps the display captured.
+        assert_eq!(exclusive_monitor_to_release(Some(1), &1), None);
+        assert_eq!(exclusive_monitor_to_release(None, &1), None);
     }
 
     #[test]
