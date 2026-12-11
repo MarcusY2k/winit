@@ -78,6 +78,159 @@ impl Default for PlatformSpecificWindowAttributes {
     }
 }
 
+/// A `toggleFullScreen:` that `set_fullscreen` sent, with what it needs to undo the change when
+/// the window doesn't make the transition.
+#[derive(Debug)]
+struct FullscreenToggle {
+    /// `fullscreen` before `set_fullscreen` changed it for this toggle.
+    previous: Option<Fullscreen>,
+    /// The application's presentation options before `set_fullscreen` changed them for this
+    /// toggle, if it changed them.
+    presentation_options: Option<NSApplicationPresentationOptions>,
+    /// Set when the transition the toggle asked for starts.
+    started: bool,
+}
+
+/// The `toggleFullScreen:` that `set_fullscreen` sent last, or the scheduled retry of the
+/// initial fullscreen, until the transition ends, fails, or doesn't start in time.
+#[derive(Debug, Default)]
+struct FullscreenToggleState(RefCell<Option<FullscreenToggle>>);
+
+impl FullscreenToggleState {
+    /// Records `toggle`, schedules its timeout or retry, then sends it (`send` does nothing for
+    /// a retry). A transition notification that AppKit delivers while `send` runs finds the
+    /// toggle already recorded.
+    fn send(&self, toggle: FullscreenToggle, schedule: impl FnOnce(), send: impl FnOnce()) {
+        self.0.replace(Some(toggle));
+        schedule();
+        send();
+    }
+
+    /// Whether a sent toggle's transition hasn't started yet, or a scheduled retry hasn't run.
+    /// AppKit drops another `toggleFullScreen:` sent in that time.
+    fn is_waiting(&self) -> bool {
+        self.0.borrow().as_ref().is_some_and(|toggle| !toggle.started)
+    }
+
+    /// Marks the transition of the waiting toggle as started. Returns whether a toggle was
+    /// waiting, so that its timeout can be canceled.
+    fn start(&self) -> bool {
+        match self.0.borrow_mut().as_mut() {
+            Some(toggle) if !toggle.started => {
+                toggle.started = true;
+                true
+            },
+            _ => false,
+        }
+    }
+
+    /// Removes the toggle when its transition ends or fails, started or not.
+    fn finish(&self) -> Option<FullscreenToggle> {
+        self.0.take()
+    }
+
+    /// Removes the toggle when its timeout fires, if its transition hasn't started.
+    fn time_out(&self) -> Option<FullscreenToggle> {
+        if self.is_waiting() {
+            self.0.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns whether a fullscreen change must wait for a pending or running native transition.
+fn fullscreen_change_must_wait(
+    in_fullscreen_transition: bool,
+    toggle: &FullscreenToggleState,
+) -> bool {
+    in_fullscreen_transition || toggle.is_waiting()
+}
+
+/// Where a toggle whose transition didn't start in time left the window.
+#[derive(Debug, PartialEq)]
+enum UnstartedToggle {
+    /// The window is fullscreen, as the toggle asked.
+    Entered,
+    /// The window is windowed, as the toggle asked, but `windowDidExitFullScreen:` didn't
+    /// restore its state.
+    Exited,
+    /// The window is still windowed: the toggle into fullscreen was ignored.
+    EnterIgnored,
+    /// The window is still fullscreen: the toggle out of fullscreen was ignored. Holds the
+    /// fullscreen state the window was in before the toggle.
+    ExitIgnored(Option<Fullscreen>),
+}
+
+/// What follows a failed or replaced transition into fullscreen.
+#[derive(Debug, PartialEq)]
+enum AfterFailedEnter {
+    /// Send the initial fullscreen toggle again after a delay.
+    Retry,
+    /// Undo the enter, stop retrying the initial fullscreen, and make the waiting change, if
+    /// any.
+    Abandon,
+}
+
+/// Only the fullscreen that the window was created with is retried, and only while no other
+/// change waits.
+fn after_failed_enter(initial_fullscreen: bool, change_waits: bool) -> AfterFailedEnter {
+    if initial_fullscreen && !change_waits {
+        AfterFailedEnter::Retry
+    } else {
+        AfterFailedEnter::Abandon
+    }
+}
+
+/// The fullscreen state a window stays in when a transition out of fullscreen didn't happen.
+#[derive(Debug, PartialEq)]
+enum FullscreenAfterFailedExit {
+    /// Borderless fullscreen on the monitor it was on before.
+    KeepBorderless(Option<MonitorHandle>),
+    /// Borderless fullscreen on the window's current monitor. `restore_presentation_options` is
+    /// set when an exclusive display was released, so the borderless presentation options are
+    /// put back.
+    UseCurrentMonitor { restore_presentation_options: bool },
+}
+
+/// Maps the fullscreen state before `set_fullscreen` asked for the exit (`previous`) to the
+/// state the window stays in.
+fn fullscreen_after_failed_exit(previous: Option<Fullscreen>) -> FullscreenAfterFailedExit {
+    match previous {
+        Some(Fullscreen::Borderless(monitor)) => FullscreenAfterFailedExit::KeepBorderless(monitor),
+        Some(Fullscreen::Exclusive(_)) => {
+            FullscreenAfterFailedExit::UseCurrentMonitor { restore_presentation_options: true }
+        },
+        None => {
+            FullscreenAfterFailedExit::UseCurrentMonitor { restore_presentation_options: false }
+        },
+    }
+}
+
+/// Compares `fullscreen`, which `set_fullscreen` set before sending the toggle, with whether the
+/// window is fullscreen now.
+fn unstarted_toggle(
+    fullscreen: Option<&Fullscreen>,
+    previous: Option<Fullscreen>,
+    window_is_fullscreen: bool,
+) -> UnstartedToggle {
+    match (fullscreen.is_some(), window_is_fullscreen) {
+        (true, true) => UnstartedToggle::Entered,
+        (false, false) => UnstartedToggle::Exited,
+        (true, false) => UnstartedToggle::EnterIgnored,
+        (false, true) => UnstartedToggle::ExitIgnored(previous),
+    }
+}
+
+/// Returns the enter toggle to undo when the window closes while an enter waits, runs or waits to
+/// be retried.
+fn fullscreen_enter_to_undo_on_close(
+    toggle: Option<FullscreenToggle>,
+    fullscreen_recorded: bool,
+) -> Option<FullscreenToggle> {
+    toggle.filter(|toggle| fullscreen_recorded && toggle.previous.is_none())
+}
+
 #[derive(Debug)]
 pub(crate) struct State {
     /// Strong reference to the global application state.
@@ -119,6 +272,11 @@ pub(crate) struct State {
     // or windowWillExitFullScreen and windowDidExitFullScreen.
     // We must not toggle fullscreen when this is true.
     in_fullscreen_transition: Cell<bool>,
+    // The `toggleFullScreen:` that `set_fullscreen` sent last. Until the transition it asked for
+    // starts (`windowWillEnterFullScreen` or `windowWillExitFullScreen`) or fails to, AppKit
+    // drops a second `toggleFullScreen:`, so a change asked for then waits in
+    // `target_fullscreen`, as during a transition.
+    fullscreen_toggle: FullscreenToggleState,
     standard_frame: Cell<Option<NSRect>>,
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
@@ -152,6 +310,13 @@ declare_class!(
         fn window_will_close(&self, _: Option<&AnyObject>) {
             trace_scope!("windowWillClose:");
             self.view().invalidate_ime_reset_requests();
+            // Cancel the pending fullscreen timeout or retry.
+            let toggle = self.finish_fullscreen_toggle();
+            self.ivars().target_fullscreen.replace(None);
+            let fullscreen_recorded = self.ivars().fullscreen.borrow().is_some();
+            if let Some(toggle) = fullscreen_enter_to_undo_on_close(toggle, fullscreen_recorded) {
+                self.undo_fullscreen_enter(toggle.presentation_options);
+            }
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
                 // Since El Capitan, we need to be careful that delegate methods can't
@@ -251,6 +416,8 @@ declare_class!(
                     *fullscreen = Some(Fullscreen::Borderless(current_monitor));
                 },
             }
+            drop(fullscreen);
+            self.fullscreen_toggle_started();
             self.ivars().in_fullscreen_transition.set(true);
         }
 
@@ -259,6 +426,7 @@ declare_class!(
         fn window_will_exit_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowWillExitFullScreen:");
 
+            self.fullscreen_toggle_started();
             self.ivars().in_fullscreen_transition.set(true);
         }
 
@@ -292,6 +460,7 @@ declare_class!(
         #[method(windowDidEnterFullScreen:)]
         fn window_did_enter_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidEnterFullScreen:");
+            self.finish_fullscreen_toggle();
             self.ivars().initial_fullscreen.set(false);
             self.ivars().in_fullscreen_transition.set(false);
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
@@ -304,6 +473,7 @@ declare_class!(
         fn window_did_exit_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidExitFullScreen:");
 
+            self.finish_fullscreen_toggle();
             self.restore_state_from_fullscreen();
             self.ivars().in_fullscreen_transition.set(false);
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
@@ -317,10 +487,12 @@ declare_class!(
         /// terminal), it creates a new virtual desktop and a transition animation.
         /// This animation takes one second and cannot be disable without
         /// elevated privileges. In this animation time, all toggleFullscreen events
-        /// will be failed. In this implementation, we will try again by using
-        /// performSelector:withObject:afterDelay: until window_did_enter_fullscreen.
+        /// will be failed. In this implementation, we will try again after half a second
+        /// (`winitRetryInitialFullscreen:`) until the window enters fullscreen, a retry fails
+        /// while another change waits, a retry's transition doesn't start in time, or a change
+        /// asked for in the meantime replaces it.
         /// It should be fine as we only do this at initialization (i.e with_fullscreen
-        /// was set).
+        /// was set). A change asked for in the meantime waits for the retry and replaces it.
         ///
         /// From Apple doc:
         /// In some cases, the transition to enter full-screen mode can fail,
@@ -330,18 +502,39 @@ declare_class!(
         #[method(windowDidFailToEnterFullScreen:)]
         fn window_did_fail_to_enter_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidFailToEnterFullScreen:");
+            let toggle = self.finish_fullscreen_toggle();
             self.ivars().in_fullscreen_transition.set(false);
-            self.ivars().target_fullscreen.replace(None);
-            if self.ivars().initial_fullscreen.get() {
-                unsafe {
-                    self.window().performSelector_withObject_afterDelay(
-                        sel!(toggleFullScreen:),
-                        None,
-                        0.5,
-                    )
-                };
-            } else {
-                self.restore_state_from_fullscreen();
+            let presentation_options = toggle.and_then(|toggle| toggle.presentation_options);
+            let change_waits = self.ivars().target_fullscreen.borrow().is_some();
+            match after_failed_enter(self.ivars().initial_fullscreen.get(), change_waits) {
+                AfterFailedEnter::Retry => {
+                    // The display and presentation options stay as they are for the retry.
+                    let retry =
+                        FullscreenToggle { previous: None, presentation_options, started: false };
+                    let retry_selector = sel!(winitRetryInitialFullscreen:);
+                    self.ivars().fullscreen_toggle.send(
+                        retry,
+                        || unsafe {
+                            self.performSelector_withObject_afterDelay(retry_selector, None, 0.5)
+                        },
+                        || (),
+                    );
+                },
+                AfterFailedEnter::Abandon => self.abandon_fullscreen_enter(presentation_options),
+            }
+        }
+
+        /// Invoked when the transition out of fullscreen fails. The window stays fullscreen.
+        #[method(windowDidFailToExitFullScreen:)]
+        fn window_did_fail_to_exit_fullscreen(&self, _: Option<&AnyObject>) {
+            trace_scope!("windowDidFailToExitFullScreen:");
+            let toggle = self.finish_fullscreen_toggle();
+            self.ivars().in_fullscreen_transition.set(false);
+            if self.ivars().fullscreen.borrow().is_none() {
+                self.keep_fullscreen_after_failed_exit(toggle.and_then(|toggle| toggle.previous));
+            }
+            if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
+                self.set_fullscreen(target_fullscreen);
             }
         }
 
@@ -433,6 +626,58 @@ declare_class!(
 
     // Key-Value Observing
     unsafe impl WindowDelegate {
+        /// Sent a while after a `toggleFullScreen:` from `set_fullscreen`, in case AppKit never
+        /// starts or fails the transition it asked for. When the window didn't make the
+        /// transition, the change `set_fullscreen` made for it is undone, so that `fullscreen`
+        /// matches the window again. Then the change waiting in `target_fullscreen` is made, so
+        /// it isn't held back for good.
+        #[method(winitFullscreenToggleTimedOut:)]
+        fn fullscreen_toggle_timed_out(&self, _: Option<&AnyObject>) {
+            trace_scope!("winitFullscreenToggleTimedOut:");
+            let Some(toggle) = self.ivars().fullscreen_toggle.time_out() else {
+                return;
+            };
+            if self.ivars().in_fullscreen_transition.get() {
+                return;
+            }
+            let window_is_fullscreen =
+                self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
+            let fullscreen = self.ivars().fullscreen.borrow().clone();
+            match unstarted_toggle(fullscreen.as_ref(), toggle.previous, window_is_fullscreen) {
+                UnstartedToggle::Entered => self.ivars().initial_fullscreen.set(false),
+                UnstartedToggle::Exited => self.restore_state_from_fullscreen(),
+                UnstartedToggle::EnterIgnored => {
+                    self.undo_fullscreen_enter(toggle.presentation_options);
+                    // Restore style and zoom, including a maximize requested during the wait.
+                    self.restore_state_from_fullscreen();
+                    self.ivars().initial_fullscreen.set(false);
+                },
+                UnstartedToggle::ExitIgnored(previous) => {
+                    self.keep_fullscreen_after_failed_exit(previous);
+                },
+            }
+            if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
+                self.set_fullscreen(target_fullscreen);
+            }
+        }
+
+        /// Sent half a second after the initial fullscreen transition failed: sends the toggle
+        /// again, unless a change asked for in the meantime replaces it.
+        #[method(winitRetryInitialFullscreen:)]
+        fn retry_initial_fullscreen(&self, _: Option<&AnyObject>) {
+            trace_scope!("winitRetryInitialFullscreen:");
+            let Some(toggle) = self.ivars().fullscreen_toggle.time_out() else {
+                return;
+            };
+            let change_waits = self.ivars().target_fullscreen.borrow().is_some();
+            match after_failed_enter(self.ivars().initial_fullscreen.get(), change_waits) {
+                AfterFailedEnter::Retry => self.send_fullscreen_toggle(self.window(), toggle),
+                AfterFailedEnter::Abandon => {
+                    self.abandon_fullscreen_enter(toggle.presentation_options)
+                },
+            }
+        }
+
         #[method(observeValueForKeyPath:ofObject:change:context:)]
         fn observe_value(
             &self,
@@ -733,6 +978,7 @@ impl WindowDelegate {
             fullscreen: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
+            fullscreen_toggle: FullscreenToggleState::default(),
             standard_frame: Cell::new(None),
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
@@ -1222,6 +1468,113 @@ impl WindowDelegate {
         }
     }
 
+    /// Sends `toggleFullScreen:` for `set_fullscreen`. Later changes wait until the transition
+    /// it asks for ends or fails, or until it doesn't start within a second. The toggle is
+    /// recorded and
+    /// its timeout scheduled before it is sent, so a transition notification that AppKit
+    /// delivers before `toggleFullScreen:` returns still finds it.
+    fn send_fullscreen_toggle(&self, window: &WinitWindow, toggle: FullscreenToggle) {
+        self.cancel_fullscreen_toggle_timeout();
+        let timed_out = sel!(winitFullscreenToggleTimedOut:);
+        self.ivars().fullscreen_toggle.send(
+            toggle,
+            || unsafe { self.performSelector_withObject_afterDelay(timed_out, None, 1.0) },
+            || window.toggleFullScreen(None),
+        );
+    }
+
+    /// The transition the toggle from `send_fullscreen_toggle` asked for has started.
+    fn fullscreen_toggle_started(&self) {
+        if self.ivars().fullscreen_toggle.start() {
+            self.cancel_fullscreen_toggle_timeout();
+        }
+    }
+
+    /// The transition has ended or failed: removes the toggle from `send_fullscreen_toggle`, if
+    /// one is recorded, and its timeout.
+    fn finish_fullscreen_toggle(&self) -> Option<FullscreenToggle> {
+        let toggle = self.ivars().fullscreen_toggle.finish();
+        if toggle.is_some() {
+            self.cancel_fullscreen_toggle_timeout();
+        }
+        toggle
+    }
+
+    /// Undoes what `set_fullscreen` did outside the window to enter fullscreen when the window
+    /// didn't enter it: releases an exclusive display and puts back the presentation options it
+    /// changed (`presentation_options`). The caller restores the window's own state.
+    fn undo_fullscreen_enter(
+        &self,
+        presentation_options: Option<NSApplicationPresentationOptions>,
+    ) {
+        let fullscreen = self.ivars().fullscreen.borrow().clone();
+        if let Some(Fullscreen::Exclusive(video_mode)) = fullscreen {
+            restore_and_release_display(&video_mode.monitor());
+            self.window().setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
+        }
+        if let Some(presentation_options) = presentation_options {
+            let mtm = MainThreadMarker::from(self);
+            NSApplication::sharedApplication(mtm).setPresentationOptions(presentation_options);
+        }
+    }
+
+    /// Abandons a failed fullscreen entry, a toggle whose transition didn't start, or a scheduled
+    /// initial retry. Undoes the entry, restores the window's state, stops retrying, and makes the
+    /// change waiting in `target_fullscreen`, if any.
+    fn abandon_fullscreen_enter(
+        &self,
+        presentation_options: Option<NSApplicationPresentationOptions>,
+    ) {
+        self.undo_fullscreen_enter(presentation_options);
+        self.restore_state_from_fullscreen();
+        self.ivars().initial_fullscreen.set(false);
+        if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
+            self.set_fullscreen(target_fullscreen);
+        }
+    }
+
+    /// Records the fullscreen state the window stays in when a transition out of fullscreen
+    /// didn't happen. `previous` is the state before `set_fullscreen` asked for the exit.
+    /// `set_fullscreen` released an exclusive display before asking, so a window that was in
+    /// exclusive fullscreen is in borderless fullscreen now, with borderless presentation
+    /// options.
+    fn keep_fullscreen_after_failed_exit(&self, previous: Option<Fullscreen>) {
+        let still = match fullscreen_after_failed_exit(previous) {
+            FullscreenAfterFailedExit::KeepBorderless(monitor) => Fullscreen::Borderless(monitor),
+            FullscreenAfterFailedExit::UseCurrentMonitor { restore_presentation_options } => {
+                if restore_presentation_options {
+                    let mtm = MainThreadMarker::from(self);
+                    let app = NSApplication::sharedApplication(mtm);
+                    self.restore_borderless_presentation_options(&app);
+                }
+                Fullscreen::Borderless(self.current_monitor_inner())
+            },
+        };
+        self.ivars().fullscreen.replace(Some(still));
+    }
+
+    /// Puts back the presentation options saved before exclusive fullscreen, or the borderless
+    /// fullscreen defaults.
+    fn restore_borderless_presentation_options(&self, app: &NSApplication) {
+        let presentation_options = self.ivars().save_presentation_opts.get().unwrap_or(
+            NSApplicationPresentationOptions::NSApplicationPresentationFullScreen
+                | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock
+                | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideMenuBar,
+        );
+        app.setPresentationOptions(presentation_options);
+    }
+
+    fn cancel_fullscreen_toggle_timeout(&self) {
+        let timed_out = sel!(winitFullscreenToggleTimedOut:);
+        let retry = sel!(winitRetryInitialFullscreen:);
+        unsafe {
+            NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(
+                self, timed_out, None,
+            );
+            NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(self, retry, None);
+        };
+    }
+
     /// This is called when the window is exiting fullscreen, whether by the
     /// user clicking on the green fullscreen button or programmatically by
     /// `toggleFullScreen:`
@@ -1307,8 +1660,13 @@ impl WindowDelegate {
         if self.ivars().is_simple_fullscreen.get() {
             return;
         }
-        if self.ivars().in_fullscreen_transition.get() {
-            // We can't set fullscreen here.
+        let ivars = self.ivars();
+        if fullscreen_change_must_wait(
+            ivars.in_fullscreen_transition.get(),
+            &ivars.fullscreen_toggle,
+        ) {
+            // We can't set fullscreen here: AppKit drops a `toggleFullScreen:` sent before the
+            // transition an earlier one asked for has ended.
             // Set fullscreen after transition.
             self.ivars().target_fullscreen.replace(Some(fullscreen));
             return;
@@ -1412,16 +1770,24 @@ impl WindowDelegate {
 
         self.ivars().fullscreen.replace(fullscreen.clone());
 
-        fn toggle_fullscreen(window: &WinitWindow) {
-            // Window level must be restored from `CGShieldingWindowLevel()
-            // + 1` back to normal in order for `toggleFullScreen` to do
-            // anything
-            window.setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
-            window.toggleFullScreen(None);
-        }
+        let previous = old_fullscreen.clone();
+        let toggle_fullscreen =
+            |window: &WinitWindow,
+             presentation_options: Option<NSApplicationPresentationOptions>| {
+                // Window level must be restored from `CGShieldingWindowLevel()
+                // + 1` back to normal in order for `toggleFullScreen` to do
+                // anything
+                window.setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
+                let toggle = FullscreenToggle { previous, presentation_options, started: false };
+                self.send_fullscreen_toggle(window, toggle);
+            };
 
         match (old_fullscreen, fullscreen) {
             (None, Some(fullscreen)) => {
+                // `windowWillEnterFullScreen:` records this again; recording it here keeps it
+                // for an exit when that notification doesn't come.
+                self.ivars().maximized.set(self.is_zoomed());
+
                 // `toggleFullScreen` doesn't work if the `StyleMask` is none, so we
                 // set a normal style temporarily. The previous state will be
                 // restored in `WindowDelegate::window_did_exit_fullscreen`.
@@ -1436,21 +1802,23 @@ impl WindowDelegate {
                 // by setting the presentation options. We do this here rather than in
                 // `window:willUseFullScreenPresentationOptions` because for some reason
                 // the menu bar remains interactable despite being hidden.
+                let mut previous_presentation_options = None;
                 if self.is_borderless_game() && matches!(fullscreen, Fullscreen::Borderless(_)) {
+                    previous_presentation_options = Some(app.presentationOptions());
                     let presentation_options = NSApplicationPresentationOptions::NSApplicationPresentationHideDock
                             | NSApplicationPresentationOptions::NSApplicationPresentationHideMenuBar;
                     app.setPresentationOptions(presentation_options);
                 }
 
-                toggle_fullscreen(self.window());
+                toggle_fullscreen(self.window(), previous_presentation_options);
             },
             (Some(Fullscreen::Borderless(_)), None) => {
                 // State is restored by `window_did_exit_fullscreen`
-                toggle_fullscreen(self.window());
+                toggle_fullscreen(self.window(), None);
             },
             (Some(Fullscreen::Exclusive(ref video_mode)), None) => {
                 restore_and_release_display(&video_mode.monitor());
-                toggle_fullscreen(self.window());
+                toggle_fullscreen(self.window(), None);
             },
             (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Exclusive(_))) => {
                 // If we're already in fullscreen mode, calling
@@ -1473,12 +1841,7 @@ impl WindowDelegate {
                 self.window().setLevel(window_level);
             },
             (Some(Fullscreen::Exclusive(ref video_mode)), Some(Fullscreen::Borderless(_))) => {
-                let presentation_options = self.ivars().save_presentation_opts.get().unwrap_or(
-                    NSApplicationPresentationOptions::NSApplicationPresentationFullScreen
-                        | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideDock
-                        | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideMenuBar
-                );
-                app.setPresentationOptions(presentation_options);
+                self.restore_borderless_presentation_options(&app);
 
                 restore_and_release_display(&video_mode.monitor());
 
@@ -1747,11 +2110,17 @@ impl WindowExtMacOS for WindowDelegate {
         let mtm = MainThreadMarker::from(self);
 
         let app = NSApplication::sharedApplication(mtm);
-        let is_native_fullscreen = self.ivars().fullscreen.borrow().is_some();
-        let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
+        let ivars = self.ivars();
+        let is_native_fullscreen = ivars.fullscreen.borrow().is_some();
+        let is_simple_fullscreen = ivars.is_simple_fullscreen.get();
 
-        // Do nothing if native fullscreen is active.
+        // Do nothing if native fullscreen is active, or a native transition is waiting to start
+        // or running.
         if is_native_fullscreen
+            || fullscreen_change_must_wait(
+                ivars.in_fullscreen_transition.get(),
+                &ivars.fullscreen_toggle,
+            )
             || (fullscreen && is_simple_fullscreen)
             || (!fullscreen && !is_simple_fullscreen)
         {
@@ -1922,5 +2291,150 @@ fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
         warn!(?theme, "could not find appearance for theme");
         // Assume system appearance in this case
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toggle(previous: Option<Fullscreen>) -> FullscreenToggle {
+        FullscreenToggle { previous, presentation_options: None, started: false }
+    }
+
+    #[test]
+    fn a_transition_that_starts_while_the_toggle_is_sent_starts_it() {
+        let state = FullscreenToggleState::default();
+        let timeout_scheduled = Cell::new(false);
+        let started_during_send = Cell::new(false);
+        state.send(
+            toggle(None),
+            || timeout_scheduled.set(true),
+            || {
+                assert!(timeout_scheduled.get(), "the timeout is scheduled before the toggle");
+                started_during_send.set(state.start());
+            },
+        );
+        assert!(started_during_send.get(), "the toggle is recorded before it is sent");
+        assert!(!state.is_waiting());
+        assert!(state.time_out().is_none(), "a started toggle doesn't time out");
+        assert!(state.finish().is_some(), "the end of the transition removes the toggle");
+    }
+
+    #[test]
+    fn a_toggle_waits_until_its_transition_starts_or_times_out() {
+        let state = FullscreenToggleState::default();
+        state.send(toggle(None), || (), || ());
+        assert!(state.is_waiting(), "a later change waits for the transition");
+        assert!(state.time_out().is_some());
+        assert!(!state.is_waiting());
+        assert!(state.time_out().is_none(), "a toggle times out once");
+        assert!(!state.start(), "a late notification finds no waiting toggle");
+    }
+
+    #[test]
+    fn a_failed_transition_finds_the_started_toggle() {
+        let state = FullscreenToggleState::default();
+        let options = NSApplicationPresentationOptions::NSApplicationPresentationHideDock;
+        state.send(
+            FullscreenToggle {
+                previous: None,
+                presentation_options: Some(options),
+                started: false,
+            },
+            || (),
+            || (),
+        );
+        assert!(state.start());
+        assert!(!state.start(), "a second notification doesn't start it again");
+        let toggle = state.finish().expect("the started toggle is kept until the transition ends");
+        assert_eq!(toggle.presentation_options, Some(options));
+        assert!(state.finish().is_none());
+    }
+
+    #[test]
+    fn an_ignored_enter_is_undone_instead_of_toggled_back() {
+        // `set_fullscreen` recorded borderless fullscreen and sent the toggle; the window stayed
+        // windowed. A waiting exit then matches the window and sends no second toggle.
+        let entered = Fullscreen::Borderless(None);
+        assert_eq!(unstarted_toggle(Some(&entered), None, false), UnstartedToggle::EnterIgnored);
+    }
+
+    #[test]
+    fn an_ignored_exit_keeps_the_fullscreen_state_the_window_is_in() {
+        let previous = Fullscreen::Borderless(None);
+        assert_eq!(
+            unstarted_toggle(None, Some(previous.clone()), true),
+            UnstartedToggle::ExitIgnored(Some(previous)),
+        );
+    }
+
+    #[test]
+    fn failed_exit_keeps_borderless_or_uses_the_current_monitor_without_a_previous_state() {
+        assert_eq!(
+            fullscreen_after_failed_exit(Some(Fullscreen::Borderless(None))),
+            FullscreenAfterFailedExit::KeepBorderless(None),
+        );
+        assert_eq!(
+            fullscreen_after_failed_exit(None),
+            FullscreenAfterFailedExit::UseCurrentMonitor { restore_presentation_options: false },
+        );
+    }
+
+    /// A pending enter can need cleanup even without saved presentation options.
+    #[test]
+    fn closing_undoes_a_pending_enter() {
+        assert!(fullscreen_enter_to_undo_on_close(Some(toggle(None)), true).is_some());
+        let started = FullscreenToggle { started: true, ..toggle(None) };
+        assert!(fullscreen_enter_to_undo_on_close(Some(started), true).is_some());
+        let exit = toggle(Some(Fullscreen::Borderless(None)));
+        assert!(fullscreen_enter_to_undo_on_close(Some(exit), true).is_none());
+        assert!(fullscreen_enter_to_undo_on_close(Some(toggle(None)), false).is_none());
+        assert!(fullscreen_enter_to_undo_on_close(None, true).is_none());
+
+        let options = NSApplicationPresentationOptions::NSApplicationPresentationHideDock;
+        let retry = FullscreenToggle { presentation_options: Some(options), ..toggle(None) };
+        let undone = fullscreen_enter_to_undo_on_close(Some(retry), true)
+            .expect("a pending initial fullscreen retry needs cleanup");
+        assert_eq!(undone.presentation_options, Some(options));
+    }
+
+    #[test]
+    fn a_toggle_the_window_followed_without_notifications_is_recognized() {
+        let entered = Fullscreen::Borderless(None);
+        assert_eq!(unstarted_toggle(Some(&entered), None, true), UnstartedToggle::Entered);
+        assert_eq!(unstarted_toggle(None, Some(entered), false), UnstartedToggle::Exited);
+    }
+
+    #[test]
+    fn only_the_initial_fullscreen_is_retried_and_a_waiting_change_replaces_it() {
+        assert_eq!(after_failed_enter(true, false), AfterFailedEnter::Retry);
+        assert_eq!(after_failed_enter(true, true), AfterFailedEnter::Abandon);
+        assert_eq!(after_failed_enter(false, false), AfterFailedEnter::Abandon);
+    }
+
+    /// Checks when a fullscreen change must wait for a toggle or retry.
+    #[test]
+    fn fullscreen_changes_wait_for_pending_and_running_transitions() {
+        let state = FullscreenToggleState::default();
+        let sent = Cell::new(false);
+        state.send(toggle(None), || (), || sent.set(true));
+        assert!(sent.get());
+        assert!(fullscreen_change_must_wait(false, &state));
+
+        assert!(state.start());
+        assert!(fullscreen_change_must_wait(true, &state));
+
+        assert!(state.finish().is_some());
+        assert!(!fullscreen_change_must_wait(false, &state));
+
+        state.send(toggle(None), || (), || ());
+        assert!(state.time_out().is_some());
+        assert!(!fullscreen_change_must_wait(false, &state));
+
+        let retry_scheduled = Cell::new(false);
+        state.send(toggle(None), || retry_scheduled.set(true), || ());
+        assert!(retry_scheduled.get());
+        assert!(fullscreen_change_must_wait(false, &state));
     }
 }
