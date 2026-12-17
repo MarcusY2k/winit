@@ -95,6 +95,10 @@ jobs:
             # Rustup is broken.
           - toolchain: nightly
             platform: { name: 'Windows 32bit GNU' }
+          # Stable 1.100+ no longer ships an i686-pc-windows-gnu host toolchain (rustc), so the
+          # stable cell cross-compiles from the x86_64 GNU host instead (see the include below).
+          - toolchain: stable
+            platform: { name: 'Windows 32bit GNU' }
           # Android is tested on stable-3
           - toolchain: '1.86'
             platform: { name: 'Android' }
@@ -102,6 +106,8 @@ jobs:
           - toolchain: '1.86'
             platform: { name: 'Redox OS' }
         include:
+          - toolchain: stable
+            platform: { name: 'Windows 32bit GNU', target: i686-pc-windows-gnu, os: windows-latest, host: -x86_64-pc-windows-gnu }
           - toolchain: '1.86'
             platform: { name: 'Android', target: aarch64-linux-android, os: ubuntu-latest, options: '--package winit --features=android-native-activity', cmd: 'apk -- ' }
           - toolchain: 'nightly'
