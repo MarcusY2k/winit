@@ -51,6 +51,7 @@ changelog entry.
   a second one.
 - On Wayland, add `platform::wayland::Clipboard::start_drag`, which starts a drag out of a window
   from the pointer button held in it. The data is asked for when a program wants it.
+- On Wayland, implement `FromStr` for `Theme`, next to its `TryFrom<&str>` implementation.
 - On X11, add `WindowExtX11::release_pointer_grab`, which lets another connection grab the pointer
   while a button is held, as a drag out of the window needs.
 - On Wayland, report two-finger touchpad `PinchGesture` and `RotationGesture` on compositors that
