@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -887,6 +888,20 @@ impl TryFrom<&str> for Theme {
     /// assert_eq!("lIghT".try_into(), Ok(Theme::Light));
     /// ```
     fn try_from(theme: &str) -> Result<Self, Self::Error> {
+        theme.parse()
+    }
+}
+
+impl FromStr for Theme {
+    type Err = ();
+
+    /// ```
+    /// use winit::window::Theme;
+    ///
+    /// assert_eq!("dark".parse(), Ok(Theme::Dark));
+    /// assert_eq!("lIghT".parse(), Ok(Theme::Light));
+    /// ```
+    fn from_str(theme: &str) -> Result<Self, Self::Err> {
         if theme.eq_ignore_ascii_case("dark") {
             Ok(Self::Dark)
         } else if theme.eq_ignore_ascii_case("light") {
